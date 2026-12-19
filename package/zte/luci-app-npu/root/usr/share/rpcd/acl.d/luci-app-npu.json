@@ -1,0 +1,10 @@
+{
+	"luci-app-npu": {
+		"description": "Grant read-only access to the ZTE ZX279133 NPU status page",
+		"read": {
+			"ubus": {
+				"luci.npu": [ "status" ]
+			}
+		}
+	}
+}

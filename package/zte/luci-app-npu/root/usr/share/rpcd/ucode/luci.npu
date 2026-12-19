@@ -1,0 +1,621 @@
+#!/usr/bin/ucode
+'use strict';
+
+// luci.npu: ZTE ZX279133 (NPPT/PPU) NPU chip-status backend for luci-app-npu.
+//
+// Read-only collector. Data sources:
+//   /sys/kernel/debug/zte-fnoffload-<dev>/control  (write "summary", then read)
+//   /sys/devices/platform/soc/19000000.ethernet/offload_info
+//   /sys/devices/platform/soc/19000000.ethernet/npu_qos
+//   /sys/devices/platform/soc/19000000.ethernet/npu_tun
+//   /sys/devices/platform/soc/19000000.ethernet/npu_esp_rss
+//   /sys/kernel/debug/zx279133-{l2br,mcast,wifi,wanid,tm}[-19000000.ethernet]
+//   /sys/module/npu/parameters/*, /sys/module/npu_pon/parameters/*
+//   /proc/modules, /proc/cpuinfo, /proc/uptime, /proc/loadavg, thermal, cpufreq
+//
+// Keep the old top-level fields (submitted, ikey, stat, age, ddr, zcam, ...)
+// for compatibility with luci-app-npu 1.x consumers.
+
+import { glob, open, readfile } from 'fs';
+
+const ZCAM_TOTAL = 5120;		// 4 blocks x 5 groups x 256 slots
+const FULL_ZCAM_THRESHOLD = 256;	// full entries overflowing to DDR above this
+const ETH_BASE = '/sys/devices/platform/soc/19000000.ethernet';
+const DEBUGFS_ROOT = '/sys/kernel/debug';
+
+function read_trim(path) {
+	let s = readfile(path);
+
+	return (s != null) ? trim(s) : '';
+}
+
+function num(v, dflt) {
+	let n = int(v);
+
+	return (n != null && n >= 0) ? n : (dflt ?? 0);
+}
+
+function hexnum(v, dflt) {
+	if (type(v) != 'string')
+		return dflt ?? 0;
+
+	let s = lc(trim(v));
+
+	if (length(s) > 2 && substr(s, 0, 2) == '0x')
+		s = substr(s, 2);
+
+	let n = int(s, 16);
+
+	return (n != null) ? n : (dflt ?? 0);
+}
+
+function line_str(v, dflt) {
+	return (v != null) ? '' + v : (dflt ?? '');
+}
+
+function kv(text) {
+	let res = {};
+
+	if (type(text) != 'string')
+		return res;
+
+	let tokens = split(trim(text), /[ \t\r\n]+/);
+
+	for (let tok in tokens) {
+		let at = index(tok, '=');
+
+		if (at > 0)
+			res[substr(tok, 0, at)] = substr(tok, at + 1);
+	}
+
+	return res;
+}
+
+function kv_first_line(text) {
+	if (type(text) != 'string' || length(trim(text)) == 0)
+		return {};
+
+	let lines = split(trim(text), '\n');
+
+	return kv(lines[0]);
+}
+
+function pair(v, dflt_total) {
+	let parts = split(v ?? '', '/');
+
+	return {
+		used: num(parts[0]),
+		total: num(parts[1], dflt_total ?? 0)
+	};
+}
+
+function find_ctrl() {
+	let paths = glob(DEBUGFS_ROOT + '/zte-fnoffload-*/control');
+
+	return (type(paths) == 'array' && length(paths) > 0) ? paths[0] : null;
+}
+
+function find_debugfs(prefix) {
+	let paths = glob(DEBUGFS_ROOT + '/' + prefix + '*');
+
+	return (type(paths) == 'array' && length(paths) > 0) ? paths[0] : null;
+}
+
+function query_summary(ctrl) {
+	for (let attempt = 0; attempt < 2; attempt++) {
+		let fd = open(ctrl, 'r+');
+
+		if (!fd)
+			return null;
+
+		let w = fd.write('summary');
+		fd.flush();
+		let raw = (w != null && w > 0) ? fd.read('all') : null;
+		fd.close();
+
+		if (type(raw) == 'string' && length(trim(raw)) > 0)
+			return raw;
+	}
+
+	return null;
+}
+
+function devname(ctrl) {
+	let parts = split(ctrl, '/');
+
+	return replace(parts[length(parts) - 2] ?? '', /^zte-fnoffload-/, '');
+}
+
+function read_offload_info() {
+	let raw = read_trim(ETH_BASE + '/offload_info');
+	let f = kv(raw);
+	let cap = hexnum(f.capabilities, 0);
+	let bits = [
+		[0, 'ZCAM'], [1, 'DDR'], [2, 'HOST_VID0'], [3, 'WANID'],
+		[4, 'STATS'], [5, 'AGE'], [6, 'PPU_MCODE'], [7, 'LAN_VID_KEY'],
+		[8, 'WAN_VID_KEY'], [9, 'NAT66_PREFIX'], [11, 'TUN_4IN6']
+	];
+	let names = [];
+
+	for (let b in bits) {
+		if ((cap & (1 << b[0])) != 0)
+			names[length(names)] = b[1];
+	}
+
+	return {
+		present: length(raw) > 0,
+		api: num(f.api),
+		ready: num(f.ready),
+		generation: num(f.generation),
+		capabilities: cap,
+		capabilities_hex: line_str(f.capabilities, '0x0'),
+		capabilities_names: names,
+		ikey_depth: num(f.ikey_depth),
+		stat_depth: num(f.stat_depth),
+		age_depth: num(f.age_depth),
+		ddr_bytes: num(f.ddr_bytes),
+		ppu_version_valid: num(f.ppu_version_valid),
+		ppu_version: line_str(f.ppu_version, '-'),
+		hardware_revision_valid: num(f.hardware_revision_valid),
+		hardware_revision: hexnum(f.hardware_revision, 0),
+		write_completion_verified: num(f.write_completion_verified)
+	};
+}
+
+function read_chip() {
+	let model = read_trim('/tmp/sysinfo/model');
+
+	if (length(model) == 0)
+		model = read_trim('/proc/device-tree/model');
+
+	let cpuinfo = readfile('/proc/cpuinfo') ?? '';
+	let lines = split(cpuinfo, '\n');
+	let cpus = 0;
+
+	for (let line in lines) {
+		if (index(trim(line), 'processor') == 0)
+			cpus++;
+	}
+
+	let freq_khz = num(read_trim('/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq'));
+	if (freq_khz == 0)
+		freq_khz = num(read_trim('/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_cur_freq'));
+
+	let temp_mc = num(read_trim('/sys/class/thermal/thermal_zone0/temp'));
+	if (temp_mc == 0)
+		temp_mc = num(read_trim('/sys/class/thermal/thermal_zone1/temp'));
+
+	let up_raw = read_trim('/proc/uptime');
+	let up_tokens = split(up_raw, /[ \t]+/);
+	let uptime_s = num(split(up_tokens[0] ?? '0', '.')[0]);
+
+	let load_raw = read_trim('/proc/loadavg');
+	let load_tokens = split(load_raw, /[ \t]+/);
+
+	return {
+		model: model,
+		board: read_trim('/tmp/sysinfo/board_name'),
+		kernel: read_trim('/proc/sys/kernel/osrelease'),
+		cpus: cpus,
+		freq_khz: freq_khz,
+		temp_mc: temp_mc,
+		uptime_s: uptime_s,
+		load1: line_str(load_tokens[0], '-'),
+		load5: line_str(load_tokens[1], '-'),
+		load15: line_str(load_tokens[2], '-')
+	};
+}
+
+function read_modules() {
+	let raw = read_trim('/proc/modules');
+	let lines = split(raw, '\n');
+	let out = [];
+
+	for (let line in lines) {
+		let t = split(trim(line), /[ \t]+/);
+
+		if (length(t) >= 4 &&
+		    (t[0] == 'npu' || t[0] == 'npu_pon' || t[0] == 'fnoffload')) {
+			out[length(out)] = {
+				name: t[0],
+				size: num(t[1]),
+				refs: num(t[2]),
+				deps: t[3]
+			};
+		}
+	}
+
+	return out;
+}
+
+function read_params() {
+	let out = [];
+	let groups = [
+		[ '/sys/module/npu/parameters/*', 'npu' ],
+		[ '/sys/module/npu_pon/parameters/*', 'npu_pon' ]
+	];
+
+	for (let g in groups) {
+		let paths = glob(g[0]);
+
+		if (type(paths) != 'array')
+			continue;
+
+		for (let p in paths) {
+			let parts = split(p, '/');
+			let name = parts[length(parts) - 1] ?? '';
+
+			out[length(out)] = {
+				group: g[1],
+				name: name,
+				value: read_trim(p)
+			};
+		}
+	}
+
+	return out;
+}
+
+function read_l2br() {
+	let path = find_debugfs('zx279133-l2br');
+	let raw = path ? read_trim(path) : '';
+
+	if (length(raw) == 0)
+		return { present: false, slots: [] };
+
+	let lines = split(raw, '\n');
+	let first = kv(lines[0]);
+	let slots = [];
+
+	for (let i = 1; i < length(lines); i++) {
+		let line = trim(lines[i]);
+
+		if (length(line) == 0 || index(line, 'slot[') != 0)
+			continue;
+
+		let f = kv(line);
+
+		slots[length(slots)] = {
+			mode: line_str(f.mode, '-'),
+			l3: num(f.l3),
+			br: line_str(f.br, '-'),
+			pon: line_str(f.pon, '-'),
+			ports: line_str(f.ports, '-'),
+			fdb_sw: num(f.fdb_sw),
+			fdb_hw: num(f.fdb_hw),
+			act: num(f.act),
+			gem: line_str(f.gem, '-'),
+			tcont: line_str(f.tcont, '-'),
+			usch: line_str(f.usch, '-')
+		};
+	}
+
+	return {
+		present: true,
+		ppu_armed: num(first.ppu_armed),
+		d13u_armed: num(first.d13u_armed),
+		vid_key_active: num(first.vid_key_active),
+		active_wan_port: num(first.active_wan_port),
+		active_count: num(first.active_count),
+		pon_active_count: num(first.pon_active_count),
+		fdb_cache: num(first.fdb_cache),
+		fdb_hw: num(first.fdb_hw),
+		slots: slots
+	};
+}
+
+function read_mcast() {
+	let path = find_debugfs('zx279133-mcast');
+	let raw = path ? read_trim(path) : '';
+	let f = kv(raw);
+
+	return {
+		present: length(raw) > 0,
+		enabled: num(f.enabled),
+		active_groups: num(f.active_groups),
+		active_acls: num(f.active_acls),
+		syncs: num(f.syncs),
+		installs: num(f.installs),
+		updates: num(f.updates),
+		removals: num(f.removals),
+		errors: num(f.errors),
+		skipped_ctrl: num(f.ctrl),
+		skipped_host: num(f.host),
+		skipped_topo: num(f.topo)
+	};
+}
+
+function read_wifi() {
+	let path = find_debugfs('zx279133_wifi');
+	let raw = path ? read_trim(path) : '';
+
+	if (length(raw) == 0)
+		return { present: false };
+
+	let f = kv_first_line(raw);
+	let stas_raw = line_str(f.stas, '0');
+	let reorder_raw = line_str(f.reorder, '0');
+
+	return {
+		present: true,
+		soc: line_str(f.soc, '-'),
+		mode: line_str(f.mode, '-'),
+		d15: num(f.d15),
+		d16: num(f.d16),
+		d17: num(f.d17),
+		d21: num(f.d21),
+		wmm_qos: num(f.wmm_qos),
+		woe_present: num(f.woe_present),
+		woe_enabled: num(f.woe_enabled),
+		static_key: num(f.static_key),
+		red_relaxed: num(f.red_relaxed),
+		reorder: line_str(split(reorder_raw, '(')[0], '0'),
+		stas: line_str(split(stas_raw, '(')[0], '0')
+	};
+}
+
+function read_wanid() {
+	let path = find_debugfs('zx279133-wanid');
+	let raw = path ? read_trim(path) : '';
+
+	if (length(raw) == 0)
+		return [];
+
+	let lines = split(raw, '\n');
+	let out = [];
+
+	for (let line in lines) {
+		let t = split(trim(line), /[ \t]+/);
+
+		if (length(t) < 6)
+			continue;
+
+		let idx = int(t[0]);
+		let rec = { index: (idx != null) ? idx : -1 };
+
+		for (let i = 1; i < length(t) - 1; i++) {
+			if (t[i] == 'mtu') rec.mtu = num(t[i + 1]);
+			else if (t[i] == 'sid') rec.sid = num(t[i + 1]);
+			else if (t[i] == 'sip') rec.sip = t[i + 1];
+			else if (t[i] == 'mac') rec.mac = t[i + 1];
+			else if (t[i] == 'pppoe') rec.pppoe = num(t[i + 1]);
+			else if (t[i] == '4in6') rec.tun4in6 = num(t[i + 1]);
+			else if (t[i] == 'users') rec.users = num(t[i + 1]);
+			else if (t[i] == 'snat') rec.snat = num(t[i + 1]);
+			else if (t[i] == 'snat6') rec.snat6 = num(t[i + 1]);
+			else if (t[i] == 'dnat6') rec.dnat6 = num(t[i + 1]);
+		}
+
+		if (rec.index >= 0 && ((rec.pppoe ?? 0) != 0 || (rec.users ?? 0) != 0))
+			out[length(out)] = rec;
+	}
+
+	return out;
+}
+
+function read_tm() {
+	let path = find_debugfs('zx279133-tm');
+	let raw = path ? read_trim(path) : '';
+	let f = kv_first_line(raw);
+
+	return {
+		present: length(raw) > 0,
+		normal_count: num(f.normal_count),
+		jumbo_count: num(f.jumbo ?? f.jumbo_20034),
+		bppe_cnt: num(f.bppe_cnt),
+		bppi_cnt: num(f.bppi_cnt),
+		fifo_cnt: num(f.fifo_cnt),
+		enable: line_str(f.enable, '0')
+	};
+}
+
+function read_qos() {
+	let raw = read_trim(ETH_BASE + '/npu_qos');
+
+	if (length(raw) == 0)
+		return { present: false, ifaces: [] };
+
+	let lines = split(raw, '\n');
+	let head = kv(lines[0]);
+	let map = {};
+	let order = [];
+	let out_ifaces = [];
+
+	for (let i = 1; i < length(lines); i++) {
+		let f = kv(lines[i]);
+
+		if (f.if == null)
+			continue;
+
+		let name = f.if;
+		let e = map[name];
+
+		if (e == null) {
+			e = {
+				name: name,
+				hw_domain: '-',
+				ssch_port: 0,
+				rate_kbps: 0,
+				nominal_kbps: 0,
+				applied: 0,
+				uncertain: 0,
+				strict_queue: 0,
+				queues: 0,
+				weights: ''
+			};
+			map[name] = e;
+			order[length(order)] = name;
+		}
+
+		if (f.hw_domain != null) e.hw_domain = f.hw_domain;
+		if (f.ssch_port != null) e.ssch_port = num(f.ssch_port);
+		if (f.rate_kbps != null) e.rate_kbps = num(f.rate_kbps);
+		if (f.nominal_kbps != null) e.nominal_kbps = num(f.nominal_kbps);
+		if (f.applied != null) e.applied = num(f.applied);
+		if (f.uncertain != null) e.uncertain = num(f.uncertain);
+		if (f.strict_queue != null) e.strict_queue = num(f.strict_queue);
+		if (f.weights != null) {
+			e.queues = length(split(f.weights, ','));
+			e.weights = f.weights;
+		}
+	}
+
+	for (let name in order)
+		out_ifaces[length(out_ifaces)] = map[name];
+
+	return {
+		present: true,
+		version: num(head.version),
+		enabled: num(head.enabled),
+		seddr_mb: num(head.seddr_mb),
+		plcr_buckets: num(head.plcr_buckets),
+		rate_unit: line_str(head.rate_unit, 'kbps'),
+		cap_unit: line_str(head.cap_unit, 'raw'),
+		full_sqm: num(head.full_sqm),
+		ifaces: out_ifaces
+	};
+}
+
+function read_tun() {
+	let f = kv(read_trim(ETH_BASE + '/npu_tun'));
+
+	return {
+		present: length(f) > 0,
+		enabled: num(f.enabled),
+		active: num(f.active),
+		auto: num(f.auto),
+		route: num(f.route),
+		ppu_armed: num(f.ppu_armed),
+		ppu_pc: line_str(f.ppu_pc, '-'),
+		tun_dev: line_str(f.tun_dev, '-'),
+		bound_dev: line_str(f.bound_dev, '-'),
+		lan_dev: line_str(f.lan_dev, '-'),
+		lan_gw_mac: line_str(f.lan_gw_mac, '-'),
+		fakeip4: line_str(f.fakeip4, '-'),
+		fakeip6: line_str(f.fakeip6, '-'),
+		rx_xmit_packets: num(f.rx_xmit_packets),
+		rx_xmit_bytes: num(f.rx_xmit_bytes),
+		rx_csum_valid: num(f.rx_csum_valid),
+		rx_route_hits: num(f.rx_route_hits),
+		rx_bypass_hits: num(f.rx_bypass_hits),
+		rx_ring_drops: num(f.rx_ring_drops),
+		rx_fallbacks: num(f.rx_fallbacks)
+	};
+}
+
+function read_esp() {
+	let f = kv(read_trim(ETH_BASE + '/npu_esp_rss'));
+
+	return {
+		present: length(f) > 0,
+		enabled: num(f.enabled),
+		active: num(f.active),
+		ipv6: num(f.ipv6),
+		zfp_esp_pc: line_str(f.zfp_esp_pc, '-'),
+		zfp_tnl_4in6: num(f.zfp_tnl_4in6),
+		zfp_tnl_rss: num(f.zfp_tnl_rss),
+		ppu_pc: line_str(f.ppu_pc, '-'),
+		rx_esp_hash_packets: num(f.rx_esp_hash_packets)
+	};
+}
+
+function status() {
+	let ctrl = find_ctrl();
+	let raw = ctrl ? query_summary(ctrl) : null;
+	let st = {
+		ok: type(raw) == 'string' && length(trim(raw)) > 0,
+		ctrl: ctrl ?? '',
+		dev: ctrl ? devname(ctrl) : '',
+		kernel: read_trim('/proc/sys/kernel/osrelease'),
+		submitted: 0,
+		tun4in6: 0,
+		retired: 0,
+		refused: 0,
+		uncertain: 0,
+		full_zcam: 0,
+		full_zcam_threshold: FULL_ZCAM_THRESHOLD,
+		full_zcam_fallback: 0,
+		stat_groups: 0,
+		ikey: { used: 0, total: 4096 },
+		stat: { used: 0, total: 1024 },
+		age: { used: 0, total: 253952 },
+		ddr: { used: 0, total: 262144 },
+		zcam: { used: 0, total: ZCAM_TOTAL },
+		zcam_exact: false,
+		zcam_hosts: null,
+		conntrack: 0,
+		conntrack_max: 0,
+		chip: {},
+		offload: {},
+		modules: [],
+		params: [],
+		l2br: { present: false, slots: [] },
+		mcast: { present: false },
+		wifi: { present: false },
+		wanid: [],
+		tm: { present: false },
+		qos: { present: false, ifaces: [] },
+		tun: { present: false },
+		esp: { present: false }
+	};
+
+	if (st.ok) {
+		let f = kv(raw);
+
+		st.submitted = num(f.submitted);
+		st.tun4in6 = num(f.tun4in6);
+		st.retired = num(f.retired);
+		st.refused = num(f.refused);
+		st.uncertain = num(f.uncertain);
+		st.full_zcam = num(f.full_zcam);
+		st.full_zcam_fallback = (st.full_zcam > FULL_ZCAM_THRESHOLD)
+			? (st.full_zcam - FULL_ZCAM_THRESHOLD) : 0;
+		st.stat_groups = num(f.stat_groups);
+
+		st.ikey = pair(f.ikey, 4096);
+		st.stat = pair(f.stat, 1024);
+		st.age = pair(f.age, 253952);
+		st.ddr = pair(f.ddr, 262144);
+
+		let zcam_flows = st.ikey.used + st.full_zcam;
+
+		if (f.zcam) {
+			st.zcam = pair(f.zcam, ZCAM_TOTAL);
+			st.zcam_exact = true;
+			st.zcam_hosts = (st.zcam.used > zcam_flows)
+				? (st.zcam.used - zcam_flows) : 0;
+		} else {
+			st.zcam = { used: zcam_flows, total: ZCAM_TOTAL };
+			st.zcam_exact = false;
+			st.zcam_hosts = null;
+		}
+	}
+
+	st.conntrack = num(readfile('/proc/sys/net/netfilter/nf_conntrack_count'));
+	st.conntrack_max = num(readfile('/proc/sys/net/netfilter/nf_conntrack_max'));
+
+	st.chip = read_chip();
+	st.offload = read_offload_info();
+	st.modules = read_modules();
+	st.params = read_params();
+	st.l2br = read_l2br();
+	st.mcast = read_mcast();
+	st.wifi = read_wifi();
+	st.wanid = read_wanid();
+	st.tm = read_tm();
+	st.qos = read_qos();
+	st.tun = read_tun();
+	st.esp = read_esp();
+
+	return st;
+}
+
+const methods = {
+	status: {
+		call: function() {
+			return status();
+		}
+	}
+};
+
+return { 'luci.npu': methods };
